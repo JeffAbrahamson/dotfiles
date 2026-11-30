@@ -8,43 +8,32 @@ readonly GITHUB_ACTIONS_APP_ID=15368
 git-branch-properties-usage() {
     cat >&2 <<'EOF'
 Usage: git-branch-properties [BRANCH]
-       git-branch-properties --set-main [--dry-run] [--yes] [--include-filtered]
+       git-branch-properties --set-main [--check NAME]... [--dry-run] [--yes]
 EOF
 }
 
-# Each gh call costs about half a second, mostly waiting on GitHub, so
-# calls that do not depend on each other run at the same time.
-#
-# Starts "$@" in the background with stdout in file $1, stderr in $1.err
-# and the exit status in $1.status, keeping at most 8 running at once.
-git-branch-properties-spawn() {
-    local out="$1"
-    shift
-    while [[ "$(jobs -rp | wc -l)" -ge 8 ]]; do
-        wait -n || break
-    done
-    { "$@" >"$out" 2>"$out.err"; echo "$?" >"$out.status"; } &
-}
-
-# Succeeds if the command spawned with output file $1 succeeded, and
-# otherwise repeats its error output.
-git-branch-properties-ok() {
-    [[ "$(cat "$1.status" 2>/dev/null)" == 0 ]] && return 0
-    cat "$1.err" >&2 2>/dev/null
-    return 1
-}
-
-# Prints the protection of branch $1 (URI-encoded as $2) from the
-# protection GET spawned with output file $3, or nothing if the branch is
-# not protected.
-git-branch-properties-protection() {
-    local branch="$1" encoded_branch="$2" file="$3"
-    if [[ "$(cat "$file.status")" == 0 ]]; then
-        cat "$file"
+# Prints the default branch as origin/HEAD says, which needs no network
+# call but can be stale, or asks gh when origin/HEAD is not set.
+git-branch-properties-default() {
+    local ref
+    if ref="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)"; then
+        echo "${ref#origin/}"
         return 0
     fi
-    case "$(jq -r '.message? // empty' "$file" 2>/dev/null)" in
+    gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name'
+}
+
+# Prints the classic protection of branch $1 (URI-encoded as $2), or null
+# if it is not protected. gh's error output goes to file $3.
+git-branch-properties-protection() {
+    local branch="$1" encoded_branch="$2" err="$3" out
+    if out="$(gh api "repos/{owner}/{repo}/branches/$encoded_branch/protection" 2>"$err")"; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    case "$(jq -r '.message? // empty' <<<"$out" 2>/dev/null)" in
         "Branch not protected")
+            echo null
             return 0
             ;;
         "Branch not found")
@@ -56,349 +45,112 @@ git-branch-properties-protection() {
     # says whether there is any protection to read.
     if [[ "$(gh api "repos/{owner}/{repo}/branches/$encoded_branch" \
         --jq '.protected' 2>/dev/null)" == "false" ]]; then
+        echo null
         return 0
     fi
-    cat "$file.err" >&2
+    cat "$err" >&2
     return 1
 }
 
-# Reads a workflow file on stdin and prints what its `on:` says about
-# pull_request: "trigger" if it runs on pull_request, and for each
-# branches, branches-ignore, paths, paths-ignore or types filter a line
-# with the key alone, then one "KEY VALUE" line per value. "unparsed"
-# means filters written as a flow mapping, which are not read. Bash has no
-# YAML parser, so this handles the forms workflows use in practice rather
-# than all of YAML.
-git-branch-properties-pr-trigger() {
-    awk '
-        function trim(s) {
-            sub(/[ \t]+#.*$/, "", s)
-            sub(/^[ \t]+/, "", s)
-            sub(/[ \t]+$/, "", s)
-            return s
-        }
-        function unquote(s) {
-            s = trim(s)
-            if (s ~ /^".*"$/ || s ~ /^\047.*\047$/)
-                s = substr(s, 2, length(s) - 2)
-            return s
-        }
-        function is_pr(s) {
-            return s ~ /(^|[^A-Za-z_-])pull_request([^A-Za-z_-]|$)/
-        }
-        # Filters in a flow mapping, such as {branches: [main]}.
-        function has_filters(s) {
-            return s ~ /^\{/ && s ~ /(branches|paths|types)/
-        }
-        function values(key, value,    n, i, items) {
-            print key
-            if (value ~ /^\[/) {
-                gsub(/^\[|\]$/, "", value)
-                n = split(value, items, ",")
-                for (i = 1; i <= n; i++)
-                    if (trim(items[i]) != "")
-                        print key, unquote(items[i])
-            } else if (value != "") {
-                print key, unquote(value)
-            }
-        }
-        { sub(/\r$/, "") }
-        /^[ \t]*(#|$)/ { next }
-        {
-            match($0, /^ */)
-            ind = RLENGTH
-            text = trim($0)
-        }
-        ind == 0 {
-            in_on = 0
-            in_pr = 0
-            list_key = ""
-            if (text ~ /^("on"|\047on\047|on)[ \t]*:/) {
-                value = trim(substr(text, index(text, ":") + 1))
-                if (value == "") {
-                    in_on = 1
-                    on_ind = -1
-                } else if (is_pr(value)) {
-                    print "trigger"
-                    if (has_filters(value))
-                        print "unparsed"
-                }
-            }
-            next
-        }
-        !in_on { next }
-        on_ind < 0 { on_ind = ind }
-        ind <= on_ind {
-            in_pr = 0
-            list_key = ""
-            if (text ~ /^-/) {
-                if (unquote(substr(text, 2)) == "pull_request")
-                    print "trigger"
-            } else if (text ~ /^("pull_request"|\047pull_request\047|pull_request)[ \t]*:/) {
-                print "trigger"
-                value = trim(substr(text, index(text, ":") + 1))
-                if (has_filters(value))
-                    print "unparsed"
-                else if (value == "" || value == "~" || value == "null")
-                    in_pr = 1
-                pr_ind = -1
-            }
-            next
-        }
-        !in_pr { next }
-        list_key != "" && text ~ /^-/ && ind >= list_ind {
-            print list_key, unquote(substr(text, 2))
-            next
-        }
-        { list_key = "" }
-        pr_ind < 0 { pr_ind = ind }
-        ind == pr_ind && match(text, /^[A-Za-z_-]+[ \t]*:/) {
-            key = substr(text, 1, RLENGTH - 1)
-            sub(/[ \t]+$/, "", key)
-            value = trim(substr(text, RLENGTH + 1))
-            if (key ~ /^(branches|branches-ignore|paths|paths-ignore|types)$/) {
-                values(key, value)
-                if (value == "") {
-                    list_key = key
-                    list_ind = ind
-                }
-            }
-        }
-    '
+# Prints branch $1's protection from JSON on stdin, marking it as the
+# default if it is $2.
+git-branch-properties-show() {
+    jq -r --arg branch "$1" --arg default_branch "$2" '
+        def yn($value): if $value then "yes" else "no" end;
+        "Branch:                  \($branch)" +
+            (if $branch == $default_branch then " (default)" else "" end),
+        "Protected:               \(. != null | yn(.))",
+        "Linear history:          \(.required_linear_history.enabled // false | yn(.))",
+        "Pull request required:   \(.required_pull_request_reviews != null | yn(.))",
+        "Passing checks required: \(.required_status_checks != null | yn(.))",
+        (if .required_status_checks != null then
+            "Required checks:         " +
+            ([.required_status_checks.checks[]?.context,
+              .required_status_checks.contexts[]?] | unique | join(", "))
+         else empty end)'
 }
 
-# Prints, as a JSON array, the jobs that the repository's own workflows
-# run on pull requests to branch $1: {name, workflow, reason}, where
-# reason is null for a job whose check should be required and otherwise
-# says why it is not. Warnings go to stderr. Fails, saying what to do,
-# when no pull_request workflow exists or none has run.
-#
-# Check names come from each workflow's latest completed pull_request run
-# rather than from the workflow files, because only a run shows the names
-# GitHub really reports: `name:` expressions evaluated, matrix
-# combinations expanded and reusable workflows as "caller / callee". The
-# files are read only for their pull_request trigger and its filters.
-git-branch-properties-pr-jobs() {
-    local branch="$1" include_filtered="$2" tmp="$3"
-    # A failing gh must not look like an empty answer to the jq after it.
-    local -
-    set -o pipefail
+# Fails unless branch $1 is the default branch on GitHub. Then, if $2 is
+# 1, prints one per line the checks that GitHub Actions ran for the
+# pull_request event on the head commit of the most recent pull request
+# into it. Whatever ran there is taken to run on every pull request; the
+# user reviews the list before anything changes, and --check overrides it.
+# Runs for other events on that commit, such as push or GitHub's own
+# dependency graph, are left out: they need not run on the next one.
+git-branch-properties-pr-checks() {
+    local branch="$1" want_checks="$2" result
+    # shellcheck disable=SC2016 # GraphQL variables, not shell ones.
+    result="$(gh api graphql -F owner='{owner}' -F name='{repo}' \
+        -f branch="$branch" -F app="$GITHUB_ACTIONS_APP_ID" -f query='
+        query($owner: String!, $name: String!, $branch: String!, $app: Int!) {
+          repository(owner: $owner, name: $name) {
+            defaultBranchRef { name }
+            pullRequests(baseRefName: $branch, first: 1,
+                         orderBy: {field: CREATED_AT, direction: DESC}) {
+              nodes {
+                number
+                commits(last: 1) { nodes { commit {
+                  checkSuites(first: 50, filterBy: {appId: $app}) { nodes {
+                    workflowRun { event }
+                    checkRuns(first: 100, filterBy: {checkType: LATEST}) {
+                      nodes { name conclusion }
+                    }
+                  } }
+                } } }
+              }
+            }
+          }
+        }')" || return 1
 
-    local workflows
-    workflows="$(gh api 'repos/{owner}/{repo}/actions/workflows?per_page=100' |
-        jq -c '[.workflows[] | select(.state == "active" and
-            (.path | startswith(".github/workflows/"))) | {id, path}]')" ||
-        return 1
-
-    # Fetch every workflow's file and pull_request runs at once, then the
-    # jobs of their runs at once, and only then go through them in order.
-    local ids=() paths=() id path file i
-    while IFS=$'\t' read -r id path; do
-        ids+=("$id")
-        paths+=("$path")
-    done < <(jq -r '.[] | [.id, .path] | @tsv' <<<"$workflows")
-    for i in "${!ids[@]}"; do
-        id="${ids[$i]}"
-        file="$(jq -rn --arg file "${paths[$i]#.github/workflows/}" '$file | @uri')"
-        git-branch-properties-spawn "$tmp/file-$id" gh api \
-            -H 'Accept: application/vnd.github.raw+json' \
-            "repos/{owner}/{repo}/contents/.github/workflows/$file?ref=$branch"
-        git-branch-properties-spawn "$tmp/runs-$id" gh api \
-            "repos/{owner}/{repo}/actions/workflows/$id/runs?event=pull_request&status=completed&per_page=20"
-    done
-    wait
-
-    # A filtered workflow skips some pull requests, and a required check
-    # that never reports blocks the pull request for good.
-    local run_id
-    for id in "${ids[@]}"; do
-        git-branch-properties-ok "$tmp/runs-$id" || return 1
-        jq -c --arg branch "$branch" '[.workflow_runs[] |
-            select((.pull_requests | length) == 0 or
-                any(.pull_requests[]; .base.ref == $branch)) | .id] |
-            .[0:3]' "$tmp/runs-$id" >"$tmp/run-ids-$id" || return 1
-        [[ "$(cat "$tmp/file-$id.status")" == 0 ]] || continue
-        git-branch-properties-pr-trigger <"$tmp/file-$id" | jq -Rs \
-            --arg branch "$branch" '
-            split("\n") | map(select(length > 0)) |
-            (map(select(. != "trigger" and . != "unparsed") |
-                    capture("^(?<key>\\S+)( (?<value>.*))?$")) |
-                group_by(.key) |
-                map({key: .[0].key, value: [.[].value | select(. != null)]}) |
-                from_entries) as $filters |
-            {
-                trigger: any(.[]; . == "trigger"),
-                reason: ([
-                    (if any(.[]; . == "unparsed")
-                        then "filters this script cannot read" else empty end),
-                    ($filters |
-                        (if has("paths") then "paths" else empty end),
-                        (if has("paths-ignore") then "paths-ignore" else empty end),
-                        (if has("branches-ignore") then "branches-ignore" else empty end),
-                        (if has("branches") and (any(.branches[];
-                                . == $branch or . == "*" or . == "**") | not)
-                            then "branches without \u0027\($branch)\u0027"
-                            else empty end),
-                        (if has("types") and (any(.types[]; . == "synchronize") | not)
-                            then "types without synchronize" else empty end))
-                ] | join(", "))
-            }' >"$tmp/trigger-$id" || return 1
-        [[ "$(jq '.trigger' "$tmp/trigger-$id")" == "true" ]] || continue
-        for run_id in $(jq -r '.[]' "$tmp/run-ids-$id"); do
-            git-branch-properties-spawn "$tmp/jobs-$run_id" gh api --paginate \
-                "repos/{owner}/{repo}/actions/runs/$run_id/jobs?filter=latest&per_page=100"
-        done
-    done
-    wait
-
-    local jobs='[]' pr_workflows=() not_run=() reason fetched
-    local latest_run latest_jobs previous_run previous_jobs
-    for i in "${!ids[@]}"; do
-        id="${ids[$i]}"
-        path="${paths[$i]}"
-        if [[ "$(cat "$tmp/file-$id.status")" != 0 ]]; then
-            echo "Note: $path is not on '$branch'; ignored." >&2
-            continue
-        fi
-        if [[ "$(jq '.trigger' "$tmp/trigger-$id")" != "true" ]]; then
-            if [[ "$(cat "$tmp/run-ids-$id")" != "[]" ]]; then
-                echo "Warning: $path has run on pull requests, but no" \
-                    "pull_request trigger was found in it on '$branch';" \
-                    "its checks are not required." >&2
-            fi
-            continue
-        fi
-        pr_workflows+=("$path")
-        reason="$(jq -r '.reason' "$tmp/trigger-$id")"
-
-        # The latest run gives the names; the one before it, if any, shows
-        # whether they stay the same from one pull request to the next.
-        latest_run="" latest_jobs="[]" previous_run="" previous_jobs="null"
-        for run_id in $(jq -r '.[]' "$tmp/run-ids-$id"); do
-            git-branch-properties-ok "$tmp/jobs-$run_id" || return 1
-            fetched="$(jq -cs '[.[].jobs[] | {name, conclusion}]' \
-                "$tmp/jobs-$run_id")" || return 1
-            [[ "$fetched" == "[]" ]] && continue
-            if [[ -z "$latest_run" ]]; then
-                latest_run="$run_id" latest_jobs="$fetched"
-            else
-                previous_run="$run_id" previous_jobs="$fetched"
-                break
-            fi
-        done
-        if [[ -z "$latest_run" ]]; then
-            echo "Warning: $path runs on pull_request but has not yet run" \
-                "any job on a pull request to '$branch'; its checks are not" \
-                "required. Open a pull request, or run the workflow on one," \
-                "then rerun --set-main." >&2
-            not_run+=("$path")
-            continue
-        fi
-
-        if [[ -n "$reason" ]]; then
-            if [[ "$include_filtered" -eq 1 ]]; then
-                echo "Warning: $path does not run on every pull request" \
-                    "($reason); its checks are required anyway because of" \
-                    "--include-filtered." >&2
-                reason=""
-            else
-                echo "Warning: $path does not run on every pull request" \
-                    "($reason); its checks are not required. Use" \
-                    "--include-filtered to require them anyway." >&2
-            fi
-        fi
-
-        # A job skipped by `if:` in the latest run reports under a name
-        # that may not match the one it has when it runs (a matrix job
-        # skipped before expansion, for instance). A name missing from the
-        # previous run may come from pull request data, such as the head
-        # branch, and would then never report on another pull request.
-        # Neither is required.
-        local new_jobs
-        new_jobs="$(jq -c --argjson previous "$previous_jobs" \
-            --arg workflow "$path" --arg reason "$reason" \
-            --arg run "$latest_run" --arg previous_run "$previous_run" '
-            [.[] | .name as $name | {
-                name,
-                workflow: $workflow,
-                reason: (if .conclusion == "skipped"
-                    then "skipped in run \($run)"
-                    elif $previous != null and
-                        (any($previous[]; .name == $name) | not)
-                    then "absent from run \($previous_run), so its name" +
-                        " may differ between pull requests"
-                    elif $reason != "" then $reason
-                    else null end)
-            }]' <<<"$latest_jobs")"
-        jq -r '.[] | select(.reason // "" |
-                startswith("skipped") or startswith("absent")) |
-            "Warning: job \u0027\(.name)\u0027 of \(.workflow) was" +
-            " \(.reason); its check is not required."' <<<"$new_jobs" >&2
-        jobs="$(jq -c --argjson new "$new_jobs" '. + $new' <<<"$jobs")"
-    done
-
-    if [[ ${#pr_workflows[@]} -eq 0 ]]; then
-        echo "No workflow in .github/workflows on '$branch' runs on" \
-            "pull_request; protection was not changed." >&2
-        echo "Add a workflow with a pull_request trigger, open a pull" \
-            "request so that it runs, then retry --set-main." >&2
+    local default_branch
+    default_branch="$(jq -r '.data.repository.defaultBranchRef.name' <<<"$result")"
+    if [[ "$default_branch" != "$branch" ]]; then
+        echo "GitHub says the default branch is '$default_branch', not" \
+            "'$branch'; run 'git remote set-head origin --auto'." >&2
         return 1
     fi
-    if [[ ${#not_run[@]} -eq ${#pr_workflows[@]} ]]; then
-        echo "No pull_request workflow has run on a pull request to" \
-            "'$branch' yet; protection was not changed." >&2
-        echo "Open a pull request against '$branch' (or run the workflow on" \
-            "an open one), wait for it to finish, then retry --set-main." >&2
+    [[ "$want_checks" -eq 1 ]] || return 0
+    local pr
+    pr="$(jq -r '.data.repository.pullRequests.nodes[0].number // empty' <<<"$result")"
+    if [[ -z "$pr" ]]; then
+        echo "No pull request into '$branch' yet, so no checks to require." \
+            "Open one and let CI run, or name checks with --check." >&2
         return 1
     fi
-    printf '%s\n' "$jobs"
-}
-
-# Protects default branch $1 (URI-encoded as $2) as --set-main
-# describes, using temporary directory $3, where the protection GET is
-# already running with output file $3/protection. Leaves the resulting
-# protection in $3/final.
-git-branch-properties-set-main() {
-    local branch="$1" encoded_branch="$2" tmp="$3"
-    local dry_run="$4" assume_yes="$5" include_filtered="$6"
-
-    # Not in a command substitution: a subshell would see the protection
-    # GET in its job table without being its parent, and wait forever.
-    local jobs protection_json
-    git-branch-properties-pr-jobs "$branch" "$include_filtered" "$tmp" \
-        >"$tmp/jobs" || return 1
-    jobs="$(cat "$tmp/jobs")"
-    wait
-    protection_json="$(git-branch-properties-protection "$branch" \
-        "$encoded_branch" "$tmp/protection")" || return 1
-    printf '%s\n' "${protection_json:-null}" >"$tmp/final"
-
-    jq -r 'map(select(.reason == null)) | group_by(.name)[] |
-        select(map(.workflow) | unique | length > 1) |
-        "Warning: check \u0027\(.[0].name)\u0027 comes from several" +
-        " workflows (\(map(.workflow) | unique | join(", "))); all must" +
-        " pass under that one name."' <<<"$jobs" >&2
-
-    local proposed current
-    proposed="$(jq -c --argjson app "$GITHUB_ACTIONS_APP_ID" '
-        [.[] | select(.reason == null) | .name] | unique |
-        map({context: ., app_id: $app})' <<<"$jobs")"
-    if [[ "$proposed" == "[]" ]]; then
-        echo "No check qualifies to be required (see the warnings above);" \
-            "protection was not changed." >&2
-        return 1
-    fi
-    current="$(jq -c '
-        if (.required_status_checks.checks // [] | length) > 0 then
-            [.required_status_checks.checks[] |
-                {context, app_id: (.app_id // -1)}]
+    # A job skipped by `if:` may report under a different name from the
+    # one it has when it runs (a matrix job, for instance).
+    local conclusion name
+    while IFS=$'\t' read -r conclusion name; do
+        if [[ "$conclusion" == SKIPPED ]]; then
+            echo "Warning: '$name' was skipped on #$pr; not required." >&2
         else
-            [.required_status_checks.contexts[]? |
-                {context: ., app_id: -1}]
-        end' <<<"${protection_json:-null}")"
+            printf '%s\n' "$name"
+        fi
+    done < <(jq -r '.data.repository.pullRequests.nodes[0].commits.nodes[]
+        .commit.checkSuites.nodes[] |
+        select(.workflowRun.event == "pull_request") | .checkRuns.nodes[] |
+        [.conclusion // "PENDING", .name] | @tsv' <<<"$result" | sort -u)
+}
+
+# Protects default branch $1 (URI-encoded as $2), whose current
+# protection is in file $3/protection. Required checks are the names in
+# file $3/checks. Leaves the resulting protection in $3/final.
+git-branch-properties-set-main() {
+    local branch="$1" encoded_branch="$2" tmp="$3" dry_run="$4" assume_yes="$5"
+    local protection_json proposed
+    protection_json="$(cat "$tmp/protection")"
+    cp "$tmp/protection" "$tmp/final"
+    proposed="$(jq -Rnc --argjson app "$GITHUB_ACTIONS_APP_ID" \
+        '[inputs | select(length > 0)] | unique | map({context: ., app_id: $app})' \
+        <"$tmp/checks")"
+    if [[ "$proposed" == "[]" ]]; then
+        echo "No GitHub Actions check ran on that pull request; protection" \
+            "was not changed. Name checks with --check." >&2
+        return 1
+    fi
 
     local payload
-    payload="$(jq -cn --argjson old "${protection_json:-null}" \
+    payload="$(jq -cn --argjson old "$protection_json" \
         --argjson checks "$proposed" '
         def actors($value):
             if $value == null then null else {
@@ -406,6 +158,7 @@ git-branch-properties-set-main() {
                 teams: [$value.teams[]?.slug],
                 apps: [$value.apps[]?.slug]
             } end;
+        ($old.required_pull_request_reviews) as $reviews |
         {
             required_status_checks: {
                 strict: (if $old.required_status_checks == null then true
@@ -413,24 +166,15 @@ git-branch-properties-set-main() {
                 checks: $checks
             },
             enforce_admins: true,
-            required_pull_request_reviews: (
-                if $old.required_pull_request_reviews == null then {
-                    dismiss_stale_reviews: false,
-                    require_code_owner_reviews: false,
-                    required_approving_review_count: 0,
-                    require_last_push_approval: false
-                } else ({
-                    dismissal_restrictions:
-                        actors($old.required_pull_request_reviews.dismissal_restrictions),
-                    dismiss_stale_reviews:
-                        $old.required_pull_request_reviews.dismiss_stale_reviews,
-                    require_code_owner_reviews:
-                        false,
-                    required_approving_review_count: 0,
-                    require_last_push_approval: false,
-                    bypass_pull_request_allowances:
-                        actors($old.required_pull_request_reviews.bypass_pull_request_allowances)
-                } | with_entries(select(.value != null))) end),
+            required_pull_request_reviews: ({
+                dismissal_restrictions: actors($reviews.dismissal_restrictions),
+                dismiss_stale_reviews: ($reviews.dismiss_stale_reviews // false),
+                require_code_owner_reviews: false,
+                required_approving_review_count: 0,
+                require_last_push_approval: false,
+                bypass_pull_request_allowances:
+                    actors($reviews.bypass_pull_request_allowances)
+            } | with_entries(select(.value != null))),
             restrictions: actors($old.restrictions),
             required_linear_history: true,
             allow_force_pushes: false,
@@ -443,11 +187,14 @@ git-branch-properties-set-main() {
         }')" || return 1
 
     local check_diff settings_diff
-    check_diff="$(jq -rn --argjson current "$current" \
+    check_diff="$(jq -rn --argjson old "$protection_json" \
         --argjson proposed "$proposed" --argjson app "$GITHUB_ACTIONS_APP_ID" '
         def app: if . == $app then "GitHub Actions"
             elif . == -1 or . == null then "any app" else "app \(.)" end;
-        ($current | map({key: .context, value: .app_id}) | from_entries) as $c |
+        ($old.required_status_checks |
+            if (.checks // [] | length) > 0 then .checks
+            else [.contexts[]? | {context: .}] end |
+            map({key: .context, value: (.app_id // -1)}) | from_entries) as $c |
         ($proposed | map({key: .context, value: .app_id}) | from_entries) as $p |
         ([($c | keys[]), ($p | keys[])] | unique | .[]) as $name |
         if ($c | has($name)) and ($p | has($name)) then
@@ -455,9 +202,9 @@ git-branch-properties-set-main() {
             else "  ~ \($name)  (\($c[$name] | app) -> \($p[$name] | app))" end
         elif ($p | has($name)) then "  + \($name)"
         else "  - \($name)  (\($c[$name] | app))" end')"
-    settings_diff="$(jq -rn --argjson old "${protection_json:-null}" '
-        def yn: if . then "yes" else "no" end;
-        def settings: {
+    settings_diff="$(jq -rn --argjson old "$protection_json" '
+        def show: if type == "boolean" then (if . then "yes" else "no" end) else . end;
+        ($old | {
             "Protected": (. != null),
             "Pull request required": (.required_pull_request_reviews != null),
             "Approving reviews": (.required_pull_request_reviews.required_approving_review_count // 0),
@@ -467,8 +214,7 @@ git-branch-properties-set-main() {
             "Force pushes allowed": (.allow_force_pushes.enabled // false),
             "Deletion allowed": (.allow_deletions.enabled // false),
             "Rules apply to admins": (.enforce_admins.enabled // false)
-        };
-        ($old | settings) as $before |
+        }) as $before |
         {
             "Protected": true, "Pull request required": true,
             "Approving reviews": 0, "Code-owner review": false,
@@ -476,8 +222,7 @@ git-branch-properties-set-main() {
             "Force pushes allowed": false, "Deletion allowed": false,
             "Rules apply to admins": true
         } | to_entries[] | select($before[.key] != .value) |
-        "  \(.key): \($before[.key] | if type == "boolean" then yn else . end)" +
-        " -> \(.value | if type == "boolean" then yn else . end)"')"
+        "  \(.key): \($before[.key] | show) -> \(.value | show)"')"
 
     echo "Required checks for '$branch' (+ added, - removed, ~ changed;" \
         "added checks are pinned to GitHub Actions):"
@@ -491,7 +236,6 @@ git-branch-properties-set-main() {
     if [[ -n "$settings_diff" ]] || grep -q '^  [-+~]' <<<"$check_diff"; then
         changed=1
     fi
-
     if [[ "$dry_run" -eq 1 ]]; then
         [[ "$changed" -eq 0 ]] && echo "Protection already matches; nothing would change."
         echo "Dry run: would PUT to repos/{owner}/{repo}/branches/$encoded_branch/protection:"
@@ -527,39 +271,28 @@ git-branch-properties() {
     if [[ "${1-}" == "-h" || "${1-}" == "--help" ]]; then
         cat <<'EOF'
 Usage: git-branch-properties [BRANCH]
-       git-branch-properties --set-main [--dry-run] [--yes] [--include-filtered]
+       git-branch-properties --set-main [--check NAME]... [--dry-run] [--yes]
 
 Show classic GitHub branch-protection properties for BRANCH, or for the
 current branch when BRANCH is omitted.
 
-  --set-main          Protect the default branch (main or master): require
-                      linear history, prohibit force pushes and deletion,
-                      and require a pull request whose CI passed
-  --dry-run           Show the changes and print the payload that would be
-                      sent; change nothing
-  --yes               Apply without asking; required when not run from a
-                      terminal
-  --include-filtered  Also require checks from workflows that do not run on
-                      every pull request
-  -h, --help          Show this help
+  --set-main      Protect the default branch (main or master): require
+                  linear history, prohibit force pushes and deletion, and
+                  require a pull request whose CI passed
+  --check NAME    Require check NAME; repeat for several. Without it, the
+                  required checks are the GitHub Actions checks that ran
+                  on the most recent pull request into the default branch
+  --dry-run       Show the changes and print the payload that would be
+                  sent; change nothing
+  --yes           Apply without asking; required when not run from a
+                  terminal
+  -h, --help      Show this help
 
---set-main recomputes the required checks on every run. They are the jobs
-of the latest completed pull_request run of each active workflow in
-.github/workflows, pinned to the GitHub Actions app, and nothing else:
-Dependabot updates, CodeQL default setup, other apps' checks and commit
-statuses are never required. These are left out, with a warning:
-
-  * workflows whose pull_request trigger has a paths, paths-ignore or
-    branches-ignore filter, a branches filter not naming the default
-    branch, or a types filter without synchronize
-  * jobs skipped in that run, or missing from the run before it (their
-    names may differ between pull requests)
-  * workflows that trigger on pull_request but have not run on one yet
-
-Current and proposed checks are shown as a diff, and nothing changes
-without confirmation (or --yes). If no workflow runs on pull_request, or
-none has run yet, nothing changes: open a pull request, or run the
-workflow on one, then retry.
+Required checks are pinned to the GitHub Actions app, so no other app and
+no commit status can satisfy them. Check the proposed list: a check that
+does not run on every pull request (a workflow with a paths filter, say)
+would block the pull requests it skips. Current and proposed checks are
+shown as a diff, and nothing changes without confirmation (or --yes).
 
 Approving reviews stay at 0, and the rules apply to admins too. Other
 settings (branch must be up to date, conversation resolution, push
@@ -577,16 +310,23 @@ EOF
         return 1
     fi
 
-    local branch set_main=0 dry_run=0 assume_yes=0 include_filtered=0
+    local branch default_branch set_main=0 dry_run=0 assume_yes=0 checks=()
     case "${1-}" in
         --set-main)
             set_main=1
             shift
             while [[ $# -gt 0 ]]; do
                 case "$1" in
+                    --check)
+                        if [[ -z "${2-}" ]]; then
+                            git-branch-properties-usage
+                            return 1
+                        fi
+                        checks+=("$2")
+                        shift
+                        ;;
                     --dry-run) dry_run=1 ;;
                     --yes) assume_yes=1 ;;
-                    --include-filtered) include_filtered=1 ;;
                     *)
                         git-branch-properties-usage
                         return 1
@@ -594,12 +334,6 @@ EOF
                 esac
                 shift
             done
-            branch="$(gh repo view --json defaultBranchRef \
-                --jq '.defaultBranchRef.name')" || return 1
-            if [[ "$branch" != "main" && "$branch" != "master" ]]; then
-                echo "Default branch is '$branch', not main or master." >&2
-                return 1
-            fi
             ;;
         -*)
             git-branch-properties-usage
@@ -618,49 +352,59 @@ EOF
             ;;
     esac
 
+    if [[ $set_main -eq 1 ]]; then
+        branch="$(git-branch-properties-default)" || return 1
+        default_branch="$branch"
+        if [[ "$branch" != "main" && "$branch" != "master" ]]; then
+            echo "Default branch is '$branch', not main or master." >&2
+            return 1
+        fi
+    fi
+
     local encoded_branch tmp
     encoded_branch="$(jq -rn --arg branch "$branch" '$branch | @uri')"
     tmp="$(mktemp -d)" || return 1
     # shellcheck disable=SC2064 # $tmp is meant to expand now.
     trap "wait; rm -rf '$tmp'" EXIT
 
-    git-branch-properties-spawn "$tmp/protection" gh api \
-        "repos/{owner}/{repo}/branches/$encoded_branch/protection"
+    # Each gh call costs about half a second, mostly waiting on GitHub, so
+    # the protection is fetched at the same time as everything else.
+    local protection_pid
+    git-branch-properties-protection "$branch" "$encoded_branch" \
+        "$tmp/protection.gh-err" >"$tmp/protection" 2>"$tmp/protection.err" &
+    protection_pid=$!
 
-    local protection_json default_branch
-    if [[ $set_main -eq 1 ]]; then
-        default_branch="$branch"
-        local status=0
-        git-branch-properties-set-main "$branch" "$encoded_branch" "$tmp" \
-            "$dry_run" "$assume_yes" "$include_filtered" || status=$?
-        if [[ $status -ne 0 || $dry_run -eq 1 ]]; then
-            return "$status"
+    if [[ $set_main -eq 0 ]]; then
+        default_branch="$(gh repo view --json defaultBranchRef \
+            --jq '.defaultBranchRef.name')" || return 1
+        if ! wait "$protection_pid"; then
+            cat "$tmp/protection.err" >&2
+            return 1
         fi
-        protection_json="$(cat "$tmp/final")"
-    else
-        git-branch-properties-spawn "$tmp/default" gh repo view \
-            --json defaultBranchRef --jq '.defaultBranchRef.name'
-        wait
-        protection_json="$(git-branch-properties-protection "$branch" \
-            "$encoded_branch" "$tmp/protection")" || return 1
-        git-branch-properties-ok "$tmp/default" || return 1
-        default_branch="$(cat "$tmp/default")"
+        git-branch-properties-show "$branch" "$default_branch" <"$tmp/protection"
+        return 0
     fi
 
-    jq -r --arg branch "$branch" --arg default_branch "$default_branch" '
-        def yn($value): if $value then "yes" else "no" end;
-        "Branch:                  \($branch)" +
-            (if $branch == $default_branch then " (default)" else "" end),
-        "Protected:               \(. != null | yn(.))",
-        "Linear history:          \(.required_linear_history.enabled // false | yn(.))",
-        "Pull request required:   \(.required_pull_request_reviews != null | yn(.))",
-        "Passing checks required: \(.required_status_checks != null | yn(.))",
-        (if .required_status_checks != null then
-            "Required checks:         " +
-            ([.required_status_checks.checks[]?.context,
-              .required_status_checks.contexts[]?] | unique | join(", "))
-         else empty end)
-    ' <<<"${protection_json:-null}"
+    # A stale origin/HEAD names the wrong branch, so this is checked before
+    # any error from protecting that branch is shown.
+    local want_checks=1
+    if [[ ${#checks[@]} -gt 0 ]]; then
+        want_checks=0
+        printf '%s\n' "${checks[@]}" >"$tmp/checks"
+    fi
+    if ! git-branch-properties-pr-checks "$branch" "$want_checks" \
+        >>"$tmp/checks"; then
+        return 1
+    fi
+    if ! wait "$protection_pid"; then
+        cat "$tmp/protection.err" >&2
+        return 1
+    fi
+
+    git-branch-properties-set-main "$branch" "$encoded_branch" "$tmp" \
+        "$dry_run" "$assume_yes" || return 1
+    [[ $dry_run -eq 1 ]] && return 0
+    git-branch-properties-show "$branch" "$default_branch" <"$tmp/final"
 }
 
 git-branch-properties "$@"

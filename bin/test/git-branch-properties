@@ -15,10 +15,11 @@ cat > "$test_dir/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 # Fake gh: logs each call, saves a PUT body to $GH_PUT, and answers
 # everything else from $GH_FIXTURES/<endpoint with punctuation as _>.
-printf '%s\n' "$*" >> "$GH_LOG"
+# A GraphQL call is logged without its query and served from "graphql".
 encode() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
-method=GET endpoint= filter=
+method=GET endpoint= filter= fields=()
 if [[ $1 == repo && $2 == view ]]; then
+    printf '%s\n' "$*" >> "$GH_LOG"
     endpoint=repo-view
     filter=$6
 else
@@ -27,12 +28,15 @@ else
         case $1 in
             --method) method=$2; shift ;;
             --jq) filter=$2; shift ;;
+            -f|-F) [[ $2 == query=* ]] || fields+=("$2"); shift ;;
             -H|--input) shift ;;
             --paginate|--silent) ;;
             *) endpoint=$1 ;;
         esac
         shift
     done
+    [[ $method == GET ]] || endpoint_prefix="--method $method "
+    echo "api ${endpoint_prefix-}$endpoint${fields[*]:+ ${fields[*]}}" >> "$GH_LOG"
 fi
 if [[ $method == PUT ]]; then
     # Store the body, and serve it back in the shape GET returns.
@@ -78,21 +82,29 @@ fail() {
 
 encode() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
 fixture() { cat > "$GH_FIXTURES/$(encode "$1")"; }
-workflows() { fixture 'repos/{owner}/{repo}/actions/workflows?per_page=100'; }
-workflow_file() { fixture "repos/{owner}/{repo}/contents/.github/workflows/$1?ref=main"; }
-workflow_runs() {
-    fixture "repos/{owner}/{repo}/actions/workflows/$1/runs?event=pull_request&status=completed&per_page=20"
+# Writes the GraphQL answer for the latest pull request, number $1 (none
+# if empty), into default branch ${2:-main}, with its pull_request check
+# runs from "name CONCLUSION" lines on stdin. Its head commit also carries
+# runs for other events, which must never become required.
+pull_request() {
+    jq -Rn --arg number "$1" --arg default "${2:-main}" '
+        [inputs | capture("^(?<name>.*) (?<conclusion>\\S+)$") |
+            if .conclusion == "null" then .conclusion = null else . end] as $runs |
+        {data: {repository: {
+            defaultBranchRef: {name: $default},
+            pullRequests: {nodes: (if $number == "" then [] else [{
+                number: ($number | tonumber),
+                commits: {nodes: [{commit: {checkSuites: {nodes: [
+                    {workflowRun: {event: "pull_request"},
+                     checkRuns: {nodes: $runs}},
+                    {workflowRun: {event: "push"},
+                     checkRuns: {nodes: [{name: "push-only", conclusion: "SUCCESS"}]}},
+                    {workflowRun: {event: "dynamic"},
+                     checkRuns: {nodes: [{name: "update-pip-graph", conclusion: "SUCCESS"}]}}
+                ]}}}]}
+            }] end)}
+        }}}' | fixture graphql
 }
-# Writes a run of PRs into main with id $1, and its jobs from "name
-# conclusion" lines on stdin.
-pr_run() {
-    local id=$1 base=${2:-main}
-    jq -Rn --argjson id "$id" '{jobs: [inputs | capture("^(?<name>.*) (?<conclusion>\\S+)$")]}' |
-        fixture "repos/{owner}/{repo}/actions/runs/$id/jobs?filter=latest&per_page=100"
-    jq -n --argjson id "$id" --arg base "$base" \
-        '{id: $id, pull_requests: [{number: 1, base: {ref: $base}}]}'
-}
-runs() { jq -s '{workflow_runs: .}'; }
 
 scenario() {
     scenario=$1
@@ -100,15 +112,8 @@ scenario() {
     mkdir -p "$dir/fixtures"
     export GH_FIXTURES="$dir/fixtures" GH_LOG="$dir/gh.log" GH_PUT="$dir/put.json"
     out="$dir/out" err="$dir/err"
+    : > "$GH_LOG"
     echo '{"defaultBranchRef": {"name": "main"}}' | fixture repo-view
-    # HEAD carries checks that must never become required.
-    cat <<'JSON' | fixture 'repos/{owner}/{repo}/commits/abc123/check-runs'
-{"check_runs": [{"name": "Dependabot", "app": {"id": 29110}},
-                {"name": "Analyze (javascript)", "app": {"id": 57789}},
-                {"name": "build", "app": {"id": 15368}}]}
-JSON
-    echo '{"statuses": [{"context": "ci/circleci"}]}' |
-        fixture 'repos/{owner}/{repo}/commits/abc123/status'
 }
 
 protected() {
@@ -145,53 +150,18 @@ expect_put() {
         fail "PUT $1 is $(jq -c "$1" "$GH_PUT"), expected $2"
 }
 put_checks='[.required_status_checks.checks[] | "\(.context)@\(.app_id)"]'
+graphql_call='api graphql owner={owner} name={repo} branch=main app=15368'
 
 ########################################################################
-scenario head-noise-matrix-reusable
-cat <<'JSON' | workflows
-{"workflows": [
-  {"id": 1, "path": ".github/workflows/ci.yml", "state": "active"},
-  {"id": 2, "path": "dynamic/dependabot/dependabot-updates", "state": "active"},
-  {"id": 3, "path": "dynamic/github-code-scanning/codeql", "state": "active"},
-  {"id": 4, "path": ".github/workflows/old.yml", "state": "disabled_manually"}
-]}
-JSON
-cat <<'YAML' | workflow_file ci.yml
-name: CI
-on:
-  push:
-    branches: [main]
-  pull_request:
-jobs:
-  test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-  lint:
-    uses: ./.github/workflows/lint.yml
-  deploy:
-    if: github.event_name == 'push'
-YAML
-# Runs come newest first. greet takes its name from the head branch.
-{
-    pr_run 101 <<'JOBS'
-test (ubuntu-latest, 3.12) success
-test (macos-latest, 3.12) failure
-lint / ruff success
-greet (feature-x) success
-deploy skipped
-JOBS
-    pr_run 99 release <<<'release-only success'
-    pr_run 100 <<'JOBS'
-test (ubuntu-latest, 3.12) success
-test (macos-latest, 3.12) success
-lint / ruff success
-greet (feature-w) success
-deploy skipped
-JOBS
-} | runs | workflow_runs 1
-pr_run 301 <<<'Analyze (javascript) success' | runs | workflow_runs 3
-pr_run 201 <<<'Dependabot success' | runs | workflow_runs 2
+scenario checks-from-latest-pull-request
+pull_request 42 <<'RUNS'
+test (ubuntu-latest, 3.12) SUCCESS
+test (macos-latest, 3.12) FAILURE
+lint / ruff SUCCESS
+lint / ruff SUCCESS
+deploy SKIPPED
+pending null
+RUNS
 
 run --set-main --dry-run
 expect_status 0
@@ -199,21 +169,18 @@ expect_no_put
 expect "$out" '+ test (ubuntu-latest, 3.12)'
 expect "$out" '+ test (macos-latest, 3.12)'
 expect "$out" '+ lint / ruff'
+expect "$out" '+ pending'
 expect "$out" 'Protected: no -> yes'
 expect "$out" 'Dry run: would PUT to repos/{owner}/{repo}/branches/main/protection:'
 expect "$out" '"app_id": 15368'
 expect "$out" '"enforce_admins": true'
-expect "$err" "job 'deploy' of .github/workflows/ci.yml was skipped"
-expect "$err" "job 'greet (feature-x)' of .github/workflows/ci.yml was absent from run 100"
-for noise in Dependabot Analyze ci/circleci release-only deploy greet; do
-    reject "$out" "$noise"
-done
-reject "$GH_LOG" commits/
-expect_calls 'repo view --json defaultBranchRef --jq .defaultBranchRef.name' 1
-expect_calls 'api repos/{owner}/{repo}/branches/main' 0
+expect "$err" "Warning: 'deploy' was skipped on #42; not required."
+reject "$out" deploy
+reject "$out" push-only
+reject "$out" update-pip-graph
+expect_calls "$graphql_call" 1
 expect_calls 'api repos/{owner}/{repo}/branches/main/protection' 1
-reject "$GH_LOG" dynamic/
-reject "$GH_LOG" old.yml
+expect_calls 'api repos/{owner}/{repo}/branches/main' 0
 cp "$out" "$test_dir/sample-dry-run"
 
 run --set-main
@@ -225,112 +192,58 @@ expect "$err" 'rerun with --yes'
 run --set-main --yes
 expect_status 0
 expect_put "$put_checks" \
-    '["lint / ruff@15368","test (macos-latest, 3.12)@15368","test (ubuntu-latest, 3.12)@15368"]'
+    '["lint / ruff@15368","pending@15368","test (macos-latest, 3.12)@15368","test (ubuntu-latest, 3.12)@15368"]'
 # The PUT response is shown; protection is not fetched again.
 expect_calls 'api repos/{owner}/{repo}/branches/main/protection' 1
-expect "$out" 'Required checks:         lint / ruff, test (macos-latest, 3.12), test (ubuntu-latest, 3.12)'
+expect "$out" 'Required checks:         lint / ruff, pending, test (macos-latest, 3.12), test (ubuntu-latest, 3.12)'
 expect_put '[.required_status_checks.strict, .enforce_admins, .required_linear_history,
     .allow_force_pushes, .allow_deletions,
     .required_pull_request_reviews.required_approving_review_count]' \
     '[true,true,true,false,false,0]'
 
 ########################################################################
-scenario trigger-forms-and-filters
-cat <<'JSON' | workflows
-{"workflows": [
-  {"id": 1, "path": ".github/workflows/ci.yml", "state": "active"},
-  {"id": 2, "path": ".github/workflows/docs.yml", "state": "active"},
-  {"id": 3, "path": ".github/workflows/unit.yml", "state": "active"},
-  {"id": 4, "path": ".github/workflows/release.yml", "state": "active"},
-  {"id": 5, "path": ".github/workflows/target.yml", "state": "active"},
-  {"id": 6, "path": ".github/workflows/labeled.yml", "state": "active"},
-  {"id": 7, "path": ".github/workflows/new.yml", "state": "active"},
-  {"id": 8, "path": ".github/workflows/ignored.yml", "state": "active"},
-  {"id": 9, "path": ".github/workflows/elsewhere.yml", "state": "active"}
-]}
-JSON
-echo 'on: [push, pull_request]' | workflow_file ci.yml
-printf '%s\n' '"on":' '  pull_request:' '    paths:' "    - 'docs/**'  # docs only" |
-    workflow_file docs.yml
-cat <<'YAML' | workflow_file unit.yml
-on:
-  pull_request:
-    branches: [ main ]
-    types: [opened, synchronize, reopened]
-YAML
-printf '%s\n' 'on:' '  pull_request: {branches: [main]}' | workflow_file release.yml
-echo 'on: pull_request_target' | workflow_file target.yml
-printf '%s\n' 'on:' '  pull_request:' '    types:' '      - labeled' |
-    workflow_file labeled.yml
-printf '%s\n' 'on:' '  - push' '  - pull_request' | workflow_file new.yml
-printf '%s\n' 'on:' '  pull_request:' '    branches-ignore: [wip/**]' |
-    workflow_file ignored.yml
-printf '%s\n' 'on:' '  pull_request:' '    branches:' '      - develop' |
-    workflow_file elsewhere.yml
-pr_run 11 <<<'build success' | runs | workflow_runs 1
-pr_run 12 <<<'docs success' | runs | workflow_runs 2
-pr_run 13 <<<'unit success' | runs | workflow_runs 3
-pr_run 14 <<<'release success' | runs | workflow_runs 4
-runs < /dev/null | workflow_runs 5
-pr_run 16 <<<'label success' | runs | workflow_runs 6
-runs < /dev/null | workflow_runs 7
-pr_run 18 <<<'ignored success' | runs | workflow_runs 8
-pr_run 19 <<<'elsewhere success' | runs | workflow_runs 9
-
-run --set-main --yes
+scenario explicit-checks
+# No pull request is needed; GitHub still confirms the default branch.
+pull_request '' < /dev/null
+run --set-main --yes --check build --check 'lint / ruff'
 expect_status 0
-expect_put "$put_checks" '["build@15368","unit@15368"]'
-expect "$err" 'docs.yml does not run on every pull request (paths)'
-expect "$err" 'release.yml does not run on every pull request (filters this script cannot read)'
-expect "$err" 'labeled.yml does not run on every pull request (types without synchronize)'
-expect "$err" 'ignored.yml does not run on every pull request (branches-ignore)'
-expect "$err" "elsewhere.yml does not run on every pull request (branches without 'main')"
-expect "$err" 'new.yml runs on pull_request but has not yet run'
-reject "$err" target.yml
+expect_put "$put_checks" '["build@15368","lint / ruff@15368"]'
+expect_calls "$graphql_call" 1
 
-run --set-main --yes --include-filtered
-expect_status 0
-expect_put "$put_checks" \
-    '["build@15368","docs@15368","elsewhere@15368","ignored@15368","label@15368","release@15368","unit@15368"]'
-expect "$err" 'required anyway because of --include-filtered'
+run --set-main --check
+expect_status 1
+expect "$err" 'Usage:'
 
 ########################################################################
-scenario no-pull-request-runs
-echo '{"workflows": [{"id": 1, "path": ".github/workflows/ci.yml", "state": "active"}]}' |
-    workflows
-echo 'on: pull_request' | workflow_file ci.yml
-runs < /dev/null | workflow_runs 1
+scenario no-pull-request
+pull_request '' < /dev/null
 run --set-main --yes
 expect_status 1
 expect_no_put
-expect "$err" "No pull_request workflow has run on a pull request to 'main' yet"
-expect "$err" "Open a pull request against 'main'"
+expect "$err" "No pull request into 'main' yet"
+
+########################################################################
+scenario no-actions-checks
+pull_request 3 <<<'deploy SKIPPED'
+run --set-main --yes
+expect_status 1
+expect_no_put
+expect "$err" 'No GitHub Actions check ran on that pull request'
+
+########################################################################
+scenario stale-default-branch
+pull_request 3 master <<<'build SUCCESS'
+run --set-main --yes
+expect_status 1
+expect_no_put
+expect "$err" "GitHub says the default branch is 'master', not 'main'"
 
 ########################################################################
 scenario gh-fails
-echo '{"workflows": [{"id": 1, "path": ".github/workflows/ci.yml", "state": "active"}]}' |
-    workflows
-echo 'on: pull_request' | workflow_file ci.yml
-# The run exists but its jobs cannot be fetched.
-pr_run 7 <<<'build success' | runs | workflow_runs 1
-rm "$GH_FIXTURES/$(encode 'repos/{owner}/{repo}/actions/runs/7/jobs?filter=latest&per_page=100')"
 run --set-main --yes
 expect_status 1
 expect_no_put
 expect "$err" 'gh: Not Found'
-reject "$err" 'has not yet run'
-
-########################################################################
-scenario no-pull-request-workflow
-echo '{"workflows": [{"id": 1, "path": ".github/workflows/push.yml", "state": "active"},
-    {"id": 2, "path": "dynamic/dependabot/dependabot-updates", "state": "active"}]}' |
-    workflows
-echo 'on: push' | workflow_file push.yml
-runs < /dev/null | workflow_runs 1
-run --set-main --yes
-expect_status 1
-expect_no_put
-expect "$err" 'No workflow in .github/workflows'
 
 ########################################################################
 scenario stale-existing-list
@@ -353,10 +266,7 @@ cat <<'JSON' | protected
   "required_conversation_resolution": {"enabled": true}
 }
 JSON
-echo '{"workflows": [{"id": 1, "path": ".github/workflows/ci.yml", "state": "active"}]}' |
-    workflows
-echo 'on: {push: {}, pull_request: {}}' | workflow_file ci.yml
-printf '%s\n' 'build success' 'test success' | pr_run 7 | runs | workflow_runs 1
+printf '%s\n' 'build SUCCESS' 'test SUCCESS' | pull_request 7
 
 run --set-main
 expect_status 1
@@ -398,14 +308,12 @@ cat <<'JSON' | protected
   "allow_deletions": {"enabled": false}
 }
 JSON
-echo '{"workflows": [{"id": 1, "path": ".github/workflows/ci.yml", "state": "active"}]}' |
-    workflows
-echo 'on: pull_request' | workflow_file ci.yml
-pr_run 7 <<<'build success' | runs | workflow_runs 1
+pull_request 7 <<<'build SUCCESS'
 run --set-main
 expect_status 0
 expect_no_put
 expect "$out" 'already matches; nothing to change'
+expect "$out" 'Required checks:         build'
 
 ########################################################################
 scenario read-only
@@ -426,12 +334,38 @@ echo '{"name": "other", "protected": false}' |
     fixture 'repos/{owner}/{repo}/branches/other'
 run other
 expect_status 0
+expect "$out" 'Branch:                  other'
+reject "$out" '(default)'
 expect "$out" 'Protected:               no'
 echo '{"name": "other", "protected": true}' |
     fixture 'repos/{owner}/{repo}/branches/other'
 run other
 expect_status 1
 expect "$err" 'gh: Not Found (HTTP 404)'
+
+########################################################################
+scenario stale-origin-head
+# origin/HEAD still names master after the default branch became main.
+git -C "$repo" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/master
+git -C "$repo" commit --quiet --allow-empty -m init
+git -C "$repo" update-ref refs/remotes/origin/master HEAD
+echo '{"message": "Branch not found"}' > \
+    "$GH_FIXTURES/$(encode 'repos/{owner}/{repo}/branches/master/protection').404"
+pull_request 3 <<<'build SUCCESS'
+run --set-main --yes
+expect_status 1
+expect_no_put
+expect "$err" "GitHub says the default branch is 'main', not 'master'"
+reject "$err" 'was not found'
+run --set-main --yes --check build
+expect_status 1
+expect_no_put
+expect "$err" "GitHub says the default branch is 'main', not 'master'"
+run
+expect_status 0
+expect "$out" 'Branch:                  main (default)'
+git -C "$repo" symbolic-ref --delete refs/remotes/origin/HEAD
+git -C "$repo" update-ref -d refs/remotes/origin/master
 
 ########################################################################
 scenario usage
@@ -443,7 +377,7 @@ expect_status 1
 expect "$err" 'Usage:'
 run --help
 expect_status 0
-expect "$out" '--include-filtered'
+expect "$out" '--check NAME'
 
 if [[ -n ${SHOW_SAMPLE-} ]]; then
     cat "$test_dir/sample-dry-run"
