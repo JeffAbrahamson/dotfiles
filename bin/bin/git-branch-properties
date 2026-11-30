@@ -12,6 +12,56 @@ Usage: git-branch-properties [BRANCH]
 EOF
 }
 
+# Each gh call costs about half a second, mostly waiting on GitHub, so
+# calls that do not depend on each other run at the same time.
+#
+# Starts "$@" in the background with stdout in file $1, stderr in $1.err
+# and the exit status in $1.status, keeping at most 8 running at once.
+git-branch-properties-spawn() {
+    local out="$1"
+    shift
+    while [[ "$(jobs -rp | wc -l)" -ge 8 ]]; do
+        wait -n || break
+    done
+    { "$@" >"$out" 2>"$out.err"; echo "$?" >"$out.status"; } &
+}
+
+# Succeeds if the command spawned with output file $1 succeeded, and
+# otherwise repeats its error output.
+git-branch-properties-ok() {
+    [[ "$(cat "$1.status" 2>/dev/null)" == 0 ]] && return 0
+    cat "$1.err" >&2 2>/dev/null
+    return 1
+}
+
+# Prints the protection of branch $1 (URI-encoded as $2) from the
+# protection GET spawned with output file $3, or nothing if the branch is
+# not protected.
+git-branch-properties-protection() {
+    local branch="$1" encoded_branch="$2" file="$3"
+    if [[ "$(cat "$file.status")" == 0 ]]; then
+        cat "$file"
+        return 0
+    fi
+    case "$(jq -r '.message? // empty' "$file" 2>/dev/null)" in
+        "Branch not protected")
+            return 0
+            ;;
+        "Branch not found")
+            echo "GitHub branch '$branch' was not found." >&2
+            return 1
+            ;;
+    esac
+    # Reading protection needs admin rights, but the branch itself still
+    # says whether there is any protection to read.
+    if [[ "$(gh api "repos/{owner}/{repo}/branches/$encoded_branch" \
+        --jq '.protected' 2>/dev/null)" == "false" ]]; then
+        return 0
+    fi
+    cat "$file.err" >&2
+    return 1
+}
+
 # Reads a workflow file on stdin and prints what its `on:` says about
 # pull_request: "trigger" if it runs on pull_request, and for each
 # branches, branches-ignore, paths, paths-ignore or types filter a line
@@ -129,7 +179,7 @@ git-branch-properties-pr-trigger() {
 # combinations expanded and reusable workflows as "caller / callee". The
 # files are read only for their pull_request trigger and its filters.
 git-branch-properties-pr-jobs() {
-    local branch="$1" include_filtered="$2"
+    local branch="$1" include_filtered="$2" tmp="$3"
     # A failing gh must not look like an empty answer to the jq after it.
     local -
     set -o pipefail
@@ -140,38 +190,78 @@ git-branch-properties-pr-jobs() {
             (.path | startswith(".github/workflows/"))) | {id, path}]')" ||
         return 1
 
-    local jobs='[]' pr_workflows=() not_run=()
-    local id path file yaml trigger reason runs run_id fetched
-    local latest_run latest_jobs previous_run previous_jobs
+    # Fetch every workflow's file and pull_request runs at once, then the
+    # jobs of their runs at once, and only then go through them in order.
+    local ids=() paths=() id path file i
     while IFS=$'\t' read -r id path; do
-        file="$(jq -rn --arg file "${path#.github/workflows/}" '$file | @uri')"
-        if ! yaml="$(gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/{owner}/{repo}/contents/.github/workflows/$file?ref=$branch" \
-            2>/dev/null)"; then
+        ids+=("$id")
+        paths+=("$path")
+    done < <(jq -r '.[] | [.id, .path] | @tsv' <<<"$workflows")
+    for i in "${!ids[@]}"; do
+        id="${ids[$i]}"
+        file="$(jq -rn --arg file "${paths[$i]#.github/workflows/}" '$file | @uri')"
+        git-branch-properties-spawn "$tmp/file-$id" gh api \
+            -H 'Accept: application/vnd.github.raw+json' \
+            "repos/{owner}/{repo}/contents/.github/workflows/$file?ref=$branch"
+        git-branch-properties-spawn "$tmp/runs-$id" gh api \
+            "repos/{owner}/{repo}/actions/workflows/$id/runs?event=pull_request&status=completed&per_page=20"
+    done
+    wait
+
+    # A filtered workflow skips some pull requests, and a required check
+    # that never reports blocks the pull request for good.
+    local run_id
+    for id in "${ids[@]}"; do
+        git-branch-properties-ok "$tmp/runs-$id" || return 1
+        jq -c --arg branch "$branch" '[.workflow_runs[] |
+            select((.pull_requests | length) == 0 or
+                any(.pull_requests[]; .base.ref == $branch)) | .id] |
+            .[0:3]' "$tmp/runs-$id" >"$tmp/run-ids-$id" || return 1
+        [[ "$(cat "$tmp/file-$id.status")" == 0 ]] || continue
+        git-branch-properties-pr-trigger <"$tmp/file-$id" | jq -Rs \
+            --arg branch "$branch" '
+            split("\n") | map(select(length > 0)) |
+            (map(select(. != "trigger" and . != "unparsed") |
+                    capture("^(?<key>\\S+)( (?<value>.*))?$")) |
+                group_by(.key) |
+                map({key: .[0].key, value: [.[].value | select(. != null)]}) |
+                from_entries) as $filters |
+            {
+                trigger: any(.[]; . == "trigger"),
+                reason: ([
+                    (if any(.[]; . == "unparsed")
+                        then "filters this script cannot read" else empty end),
+                    ($filters |
+                        (if has("paths") then "paths" else empty end),
+                        (if has("paths-ignore") then "paths-ignore" else empty end),
+                        (if has("branches-ignore") then "branches-ignore" else empty end),
+                        (if has("branches") and (any(.branches[];
+                                . == $branch or . == "*" or . == "**") | not)
+                            then "branches without \u0027\($branch)\u0027"
+                            else empty end),
+                        (if has("types") and (any(.types[]; . == "synchronize") | not)
+                            then "types without synchronize" else empty end))
+                ] | join(", "))
+            }' >"$tmp/trigger-$id" || return 1
+        [[ "$(jq '.trigger' "$tmp/trigger-$id")" == "true" ]] || continue
+        for run_id in $(jq -r '.[]' "$tmp/run-ids-$id"); do
+            git-branch-properties-spawn "$tmp/jobs-$run_id" gh api --paginate \
+                "repos/{owner}/{repo}/actions/runs/$run_id/jobs?filter=latest&per_page=100"
+        done
+    done
+    wait
+
+    local jobs='[]' pr_workflows=() not_run=() reason fetched
+    local latest_run latest_jobs previous_run previous_jobs
+    for i in "${!ids[@]}"; do
+        id="${ids[$i]}"
+        path="${paths[$i]}"
+        if [[ "$(cat "$tmp/file-$id.status")" != 0 ]]; then
             echo "Note: $path is not on '$branch'; ignored." >&2
             continue
         fi
-        trigger="$(git-branch-properties-pr-trigger <<<"$yaml" | jq -Rs '
-            split("\n") | map(select(length > 0)) | {
-                trigger: any(.[]; . == "trigger"),
-                unparsed: any(.[]; . == "unparsed"),
-                filters: (map(select(. != "trigger" and . != "unparsed") |
-                        capture("^(?<key>\\S+)( (?<value>.*))?$")) |
-                    group_by(.key) |
-                    map({key: .[0].key,
-                        value: [.[].value | select(. != null)]}) |
-                    from_entries)
-            }')" || return 1
-
-        runs="$(gh api \
-            "repos/{owner}/{repo}/actions/workflows/$id/runs?event=pull_request&status=completed&per_page=20" |
-            jq -c --arg branch "$branch" '[.workflow_runs[] |
-                select((.pull_requests | length) == 0 or
-                    any(.pull_requests[]; .base.ref == $branch)) | .id] |
-                .[0:3]')" || return 1
-
-        if [[ "$(jq '.trigger' <<<"$trigger")" != "true" ]]; then
-            if [[ "$runs" != "[]" ]]; then
+        if [[ "$(jq '.trigger' "$tmp/trigger-$id")" != "true" ]]; then
+            if [[ "$(cat "$tmp/run-ids-$id")" != "[]" ]]; then
                 echo "Warning: $path has run on pull requests, but no" \
                     "pull_request trigger was found in it on '$branch';" \
                     "its checks are not required." >&2
@@ -179,29 +269,15 @@ git-branch-properties-pr-jobs() {
             continue
         fi
         pr_workflows+=("$path")
-
-        # A filtered workflow skips some pull requests, and a required
-        # check that never reports blocks the pull request for good.
-        reason="$(jq -r --arg branch "$branch" '[
-            (if .unparsed then "filters this script cannot read" else empty end),
-            (.filters |
-                (if has("paths") then "paths" else empty end),
-                (if has("paths-ignore") then "paths-ignore" else empty end),
-                (if has("branches-ignore") then "branches-ignore" else empty end),
-                (if has("branches") and (any(.branches[];
-                        . == $branch or . == "*" or . == "**") | not)
-                    then "branches without \u0027\($branch)\u0027" else empty end),
-                (if has("types") and (any(.types[]; . == "synchronize") | not)
-                    then "types without synchronize" else empty end))
-            ] | join(", ")' <<<"$trigger")"
+        reason="$(jq -r '.reason' "$tmp/trigger-$id")"
 
         # The latest run gives the names; the one before it, if any, shows
         # whether they stay the same from one pull request to the next.
         latest_run="" latest_jobs="[]" previous_run="" previous_jobs="null"
-        for run_id in $(jq -r '.[]' <<<"$runs"); do
-            fetched="$(gh api --paginate \
-                "repos/{owner}/{repo}/actions/runs/$run_id/jobs?filter=latest&per_page=100" |
-                jq -cs '[.[].jobs[] | {name, conclusion}]')" || return 1
+        for run_id in $(jq -r '.[]' "$tmp/run-ids-$id"); do
+            git-branch-properties-ok "$tmp/jobs-$run_id" || return 1
+            fetched="$(jq -cs '[.[].jobs[] | {name, conclusion}]' \
+                "$tmp/jobs-$run_id")" || return 1
             [[ "$fetched" == "[]" ]] && continue
             if [[ -z "$latest_run" ]]; then
                 latest_run="$run_id" latest_jobs="$fetched"
@@ -259,7 +335,7 @@ git-branch-properties-pr-jobs() {
             "Warning: job \u0027\(.name)\u0027 of \(.workflow) was" +
             " \(.reason); its check is not required."' <<<"$new_jobs" >&2
         jobs="$(jq -c --argjson new "$new_jobs" '. + $new' <<<"$jobs")"
-    done < <(jq -r '.[] | [.id, .path] | @tsv' <<<"$workflows")
+    done
 
     if [[ ${#pr_workflows[@]} -eq 0 ]]; then
         echo "No workflow in .github/workflows on '$branch' runs on" \
@@ -278,15 +354,24 @@ git-branch-properties-pr-jobs() {
     printf '%s\n' "$jobs"
 }
 
-# Protects default branch $1, with protection $2 (JSON, or empty if the
-# branch is unprotected), as --set-main describes.
+# Protects default branch $1 (URI-encoded as $2) as --set-main
+# describes, using temporary directory $3, where the protection GET is
+# already running with output file $3/protection. Leaves the resulting
+# protection in $3/final.
 git-branch-properties-set-main() {
-    local branch="$1" encoded_branch="$2" protection_json="$3"
+    local branch="$1" encoded_branch="$2" tmp="$3"
     local dry_run="$4" assume_yes="$5" include_filtered="$6"
 
-    local jobs
-    jobs="$(git-branch-properties-pr-jobs "$branch" "$include_filtered")" ||
-        return 1
+    # Not in a command substitution: a subshell would see the protection
+    # GET in its job table without being its parent, and wait forever.
+    local jobs protection_json
+    git-branch-properties-pr-jobs "$branch" "$include_filtered" "$tmp" \
+        >"$tmp/jobs" || return 1
+    jobs="$(cat "$tmp/jobs")"
+    wait
+    protection_json="$(git-branch-properties-protection "$branch" \
+        "$encoded_branch" "$tmp/protection")" || return 1
+    printf '%s\n' "${protection_json:-null}" >"$tmp/final"
 
     jq -r 'map(select(.reason == null)) | group_by(.name)[] |
         select(map(.workflow) | unique | length > 1) |
@@ -432,9 +517,10 @@ git-branch-properties-set-main() {
     fi
 
     echo "Protecting '$branch'..."
+    # The response is the new protection, so it need not be fetched again.
     gh api --method PUT \
         "repos/{owner}/{repo}/branches/$encoded_branch/protection" \
-        --input - --silent <<<"$payload"
+        --input - <<<"$payload" >"$tmp/final"
 }
 
 git-branch-properties() {
@@ -532,37 +618,34 @@ EOF
             ;;
     esac
 
-    local encoded_branch
+    local encoded_branch tmp
     encoded_branch="$(jq -rn --arg branch "$branch" '$branch | @uri')"
+    tmp="$(mktemp -d)" || return 1
+    # shellcheck disable=SC2064 # $tmp is meant to expand now.
+    trap "wait; rm -rf '$tmp'" EXIT
 
-    local branch_json
-    if ! branch_json="$(gh api \
-        "repos/{owner}/{repo}/branches/$encoded_branch" 2>/dev/null)"; then
-        echo "GitHub branch '$branch' was not found." >&2
-        return 1
-    fi
+    git-branch-properties-spawn "$tmp/protection" gh api \
+        "repos/{owner}/{repo}/branches/$encoded_branch/protection"
 
-    local protection_json=""
-    if [[ "$(jq -r '.protected' <<<"$branch_json")" == "true" ]]; then
-        protection_json="$(gh api \
-            "repos/{owner}/{repo}/branches/$encoded_branch/protection")" || return 1
-    fi
-
+    local protection_json default_branch
     if [[ $set_main -eq 1 ]]; then
+        default_branch="$branch"
         local status=0
-        git-branch-properties-set-main "$branch" "$encoded_branch" \
-            "$protection_json" "$dry_run" "$assume_yes" \
-            "$include_filtered" || status=$?
+        git-branch-properties-set-main "$branch" "$encoded_branch" "$tmp" \
+            "$dry_run" "$assume_yes" "$include_filtered" || status=$?
         if [[ $status -ne 0 || $dry_run -eq 1 ]]; then
             return "$status"
         fi
-        protection_json="$(gh api \
-            "repos/{owner}/{repo}/branches/$encoded_branch/protection")" || return 1
+        protection_json="$(cat "$tmp/final")"
+    else
+        git-branch-properties-spawn "$tmp/default" gh repo view \
+            --json defaultBranchRef --jq '.defaultBranchRef.name'
+        wait
+        protection_json="$(git-branch-properties-protection "$branch" \
+            "$encoded_branch" "$tmp/protection")" || return 1
+        git-branch-properties-ok "$tmp/default" || return 1
+        default_branch="$(cat "$tmp/default")"
     fi
-
-    local default_branch
-    default_branch="$(gh repo view --json defaultBranchRef \
-        --jq '.defaultBranchRef.name')" || return 1
 
     jq -r --arg branch "$branch" --arg default_branch "$default_branch" '
         def yn($value): if $value then "yes" else "no" end;

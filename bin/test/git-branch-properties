@@ -40,16 +40,22 @@ if [[ $method == PUT ]]; then
     jq 'with_entries(if (.value | type) == "boolean"
             then .value = {enabled: .value} else . end) |
         .required_status_checks.contexts =
-            [.required_status_checks.checks[].context]' "$GH_PUT" \
-        > "$GH_FIXTURES/$(encode "$endpoint")"
-    jq '.protected = true' "$GH_FIXTURES/$(encode "${endpoint%/protection}")" \
-        > "$GH_FIXTURES/branch.tmp" &&
-        mv "$GH_FIXTURES/branch.tmp" "$GH_FIXTURES/$(encode "${endpoint%/protection}")"
+            [.required_status_checks.checks[].context]' "$GH_PUT" |
+        tee "$GH_FIXTURES/$(encode "$endpoint")"
     exit 0
 fi
 file="$GH_FIXTURES/$(encode "$endpoint")"
+if [[ -f $file.404 ]]; then
+    cat "$file.404"
+    echo "gh: $(jq -r .message "$file.404") (HTTP 404)" >&2
+    exit 1
+fi
 if [[ ! -f $file ]]; then
-    echo "gh: Not Found (HTTP 404)" >&2
+    # Like gh, print the error body and then the message.
+    message="Not Found"
+    [[ $endpoint == */protection ]] && message="Branch not protected"
+    printf '{"message": "%s"}' "$message"
+    echo "gh: $message (HTTP 404)" >&2
     exit 1
 fi
 if [[ -n $filter ]]; then
@@ -95,8 +101,6 @@ scenario() {
     export GH_FIXTURES="$dir/fixtures" GH_LOG="$dir/gh.log" GH_PUT="$dir/put.json"
     out="$dir/out" err="$dir/err"
     echo '{"defaultBranchRef": {"name": "main"}}' | fixture repo-view
-    echo '{"name": "main", "protected": false, "commit": {"sha": "abc123"}}' |
-        fixture 'repos/{owner}/{repo}/branches/main'
     # HEAD carries checks that must never become required.
     cat <<'JSON' | fixture 'repos/{owner}/{repo}/commits/abc123/check-runs'
 {"check_runs": [{"name": "Dependabot", "app": {"id": 29110}},
@@ -109,8 +113,6 @@ JSON
 
 protected() {
     fixture 'repos/{owner}/{repo}/branches/main/protection'
-    echo '{"name": "main", "protected": true, "commit": {"sha": "abc123"}}' |
-        fixture 'repos/{owner}/{repo}/branches/main'
 }
 
 run() {
@@ -127,6 +129,12 @@ expect() {
 }
 reject() {
     ! grep -qF -- "$2" "$1" || fail "unexpected in $(basename "$1"): $2"
+}
+# Counts the gh calls logged whose arguments are exactly $1.
+expect_calls() {
+    local count
+    count=$(grep -cxF -- "$1" "$GH_LOG")
+    [[ $count -eq $2 ]] || fail "$count calls of '$1', expected $2"
 }
 expect_no_put() {
     [[ ! -e $GH_PUT ]] || fail "protection was changed: $(cat "$GH_PUT")"
@@ -201,6 +209,9 @@ for noise in Dependabot Analyze ci/circleci release-only deploy greet; do
     reject "$out" "$noise"
 done
 reject "$GH_LOG" commits/
+expect_calls 'repo view --json defaultBranchRef --jq .defaultBranchRef.name' 1
+expect_calls 'api repos/{owner}/{repo}/branches/main' 0
+expect_calls 'api repos/{owner}/{repo}/branches/main/protection' 1
 reject "$GH_LOG" dynamic/
 reject "$GH_LOG" old.yml
 cp "$out" "$test_dir/sample-dry-run"
@@ -210,10 +221,14 @@ expect_status 1
 expect_no_put
 expect "$err" 'rerun with --yes'
 
+: > "$GH_LOG"
 run --set-main --yes
 expect_status 0
 expect_put "$put_checks" \
     '["lint / ruff@15368","test (macos-latest, 3.12)@15368","test (ubuntu-latest, 3.12)@15368"]'
+# The PUT response is shown; protection is not fetched again.
+expect_calls 'api repos/{owner}/{repo}/branches/main/protection' 1
+expect "$out" 'Required checks:         lint / ruff, test (macos-latest, 3.12), test (ubuntu-latest, 3.12)'
 expect_put '[.required_status_checks.strict, .enforce_admins, .required_linear_history,
     .allow_force_pushes, .allow_deletions,
     .required_pull_request_reviews.required_approving_review_count]' \
@@ -391,6 +406,32 @@ run --set-main
 expect_status 0
 expect_no_put
 expect "$out" 'already matches; nothing to change'
+
+########################################################################
+scenario read-only
+run
+expect_status 0
+expect "$out" 'Branch:                  main (default)'
+expect "$out" 'Protected:               no'
+expect_calls 'api repos/{owner}/{repo}/branches/main' 0
+echo '{"message": "Branch not found"}' > \
+    "$GH_FIXTURES/$(encode 'repos/{owner}/{repo}/branches/nope/protection').404"
+run nope
+expect_status 1
+expect "$err" "GitHub branch 'nope' was not found."
+# Without admin rights the protection GET fails; the branch still tells.
+echo '{"message": "Not Found"}' > \
+    "$GH_FIXTURES/$(encode 'repos/{owner}/{repo}/branches/other/protection').404"
+echo '{"name": "other", "protected": false}' |
+    fixture 'repos/{owner}/{repo}/branches/other'
+run other
+expect_status 0
+expect "$out" 'Protected:               no'
+echo '{"name": "other", "protected": true}' |
+    fixture 'repos/{owner}/{repo}/branches/other'
+run other
+expect_status 1
+expect "$err" 'gh: Not Found (HTTP 404)'
 
 ########################################################################
 scenario usage
