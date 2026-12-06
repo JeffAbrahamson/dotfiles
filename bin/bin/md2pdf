@@ -130,20 +130,30 @@ fix_math_delims() {
         my @stash;
         s/^(`{3,}|~{3,})[^\n]*\n.*?^\1[ \t]*\n?/push(@stash, $&) && "\x01STASH$#stash\x02"/gmse;
         s/(`+)[^`\n]*?\1/push(@stash, $&) && "\x01STASH$#stash\x02"/gse;
+        # The math produced by each rewrite, and the math already present,
+        # is stashed too: the bare inline rule below would otherwise
+        # rewrite parentheses inside real math, e.g. \left(\frac{a}{b}\right)
+        # or \max(x_i,0).
         # \[ ... \] -> $$ ... $$  (display, backslashes intact)
-        s/\\\[(.*?)\\\]/"\$\$" . $1 . "\$\$"/gse;
+        s/\\\[(.*?)\\\]/push(@stash, "\$\$$1\$\$") && "\x01STASH$#stash\x02"/gse;
         # \( ... \) -> $ ... $  (inline, backslashes intact)
-        s/\\\((.*?)\\\)/"\$" . $1 . "\$"/gse;
+        s/\\\((.*?)\\\)/push(@stash, "\$$1\$") && "\x01STASH$#stash\x02"/gse;
         # Bare block math: a line containing only "[", ..., a line containing
         # only "]". Real Markdown never has a lone "[" on its own line, so
         # this does not collide with links or reference definitions.
-        s/^\[[ \t]*\n(.*?)\n\][ \t]*$/"\$\$\n" . $1 . "\n\$\$"/gmse;
+        s/^\[[ \t]*\n(.*?)\n\][ \t]*$/push(@stash, "\$\$\n$1\n\$\$") && "\x01STASH$#stash\x02"/gmse;
+        # Existing $$ ... $$ and $ ... $ math. Inline dollars follow the
+        # pandoc rules, so that prices such as "$5 and $10" are not taken
+        # for math.
+        s/(?<!\\)\$\$.*?(?<!\\)\$\$/push(@stash, $&) && "\x01STASH$#stash\x02"/gse;
+        s/(?<![\\\$])\$(?![\s\$])(?:\\.|[^\$\\\n]|\n(?![ \t]*\n))*?(?<![\s\\])\$(?!\d)/push(@stash, $&) && "\x01STASH$#stash\x02"/gse;
         # Bare inline math: (...) with no spaces/parens/newlines inside,
         # containing a LaTeX-ish token (\command, _{, or ^{). Plain prose
         # in parentheses essentially never matches this shape.
         s/\(([^()\s]*(?:\\[a-zA-Z]+|[_^]\{)[^()\s]*)\)/"\$" . $1 . "\$"/ge;
-        # Restore the protected code.
-        s/\x01STASH(\d+)\x02/$stash[$1]/gse;
+        # Restore the protected code and math. Loop because a stashed
+        # span can itself contain a placeholder (code inside math).
+        1 while s/\x01STASH(\d+)\x02/$stash[$1]/gse;
     ' "$file"
 }
 

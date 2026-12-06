@@ -137,6 +137,48 @@ d^2 = e^2 + f^2
     assert "d2=e2+f2" in compact_text
 
 
+def test_md2pdf_leaves_parentheses_inside_existing_math_untouched(
+    tmp_path: Path,
+) -> None:
+    markdown = tmp_path / "parens-in-math.md"
+    pdf = tmp_path / "parens-in-math.pdf"
+    # The bare inline rule once rewrote \left(\frac{a}{b}\right) to
+    # \left$\frac{a}{b}\right$, which xelatex rejects with "Missing
+    # delimiter (. inserted)".
+    markdown.write_text(
+        r"""# Parentheses in math
+
+$$
+w = 1 + \exp\left(-\left(\frac{a_j}{s}\right)^2\right)
+$$
+
+Inline: $c_i = \max(q_{i-1}-q_i,0)$ costs $5 and $10.
+
+Backslash-escaped block:
+
+\[
+\left(\frac{u_1}{v}\right)
+\]
+""",
+        encoding="utf-8",
+    )
+
+    subprocess.run(
+        [str(MD2PDF), "-D", "-o", str(pdf), str(markdown)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    extracted_text = subprocess.run(
+        ["pdftotext", str(pdf), "-"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "costs $5 and $10" in " ".join(extracted_text.split())
+
+
 def test_md2pdf_leaves_code_containing_bracket_like_math_untouched(
     tmp_path: Path,
 ) -> None:
