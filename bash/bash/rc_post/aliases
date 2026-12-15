@@ -630,6 +630,33 @@ tsd-balance() {
 
 # rpass() { head -c $((500 + $RANDOM)) < /dev/urandom | sha1sum; }
 rpass() { head -c $((40 + $RANDOM / 2000)) < /dev/urandom | base64; }
+
+# Read, set, export: prompt for a variable's value without echoing it, then
+# export it, so that secrets such as API tokens stay out of shell history.
+# For example, "rse CLOUDFLARE_API_TOKEN".
+rse() {
+    # Prefixed because a local would shadow a target of the same name.
+    local _rse_value
+    # Glob rather than regex ranges, as the latter admit accented letters in
+    # some locales.  Export would then fail, printing the value in its error.
+    if [[ $# != 1 || $1 != [a-zA-Z_]* || $1 == *[!a-zA-Z0-9_]* ]]; then
+        # Don't repeat the argument: it may be a mistakenly pasted secret.
+        echo "Usage: rse VARIABLE_NAME" >&2
+        return 2
+    fi
+    if ! read -rsp "$1: " _rse_value; then
+        echo >&2
+        echo "rse: no value read, $1 unchanged" >&2
+        return 1
+    fi
+    echo >&2
+    if [[ -z $_rse_value ]]; then
+        echo "rse: empty value, $1 unchanged" >&2
+        return 1
+    fi
+    export "$1=$_rse_value"
+}
+
 # voyages() { libreoffice $HOME/work/finance/France/impots/$(date '+%Y')/voyages.ods & }
 cheque() { libreoffice $HOME/data/chequier.ods & }
 secu() { libreoffice $HOME/data/secu.ods & }

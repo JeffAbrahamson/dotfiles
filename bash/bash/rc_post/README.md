@@ -9,6 +9,8 @@ This directory contains hook snippets sourced after the main interactive-shell s
   (`resfind`, `rescd`, `resgrep`, `resmake`) work on directories under
   `~/work` that contain a `.research` marker file; `resmake` creates the
   marker, and each helper's `--help` lists the others.
+  `rse VARIABLE_NAME` prompts for a value without echoing it and exports
+  it, keeping secrets out of shell history.
 * [`aws`](aws) defines AWS profile and S3 inventory/audit helpers.
 * [`docker`](docker) defines `docker-cleanup`, which prunes build cache by age
   first, then size, reporting cache size before each step and on exit.

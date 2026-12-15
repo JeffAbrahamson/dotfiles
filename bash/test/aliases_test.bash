@@ -295,6 +295,41 @@ test_jb_git_status() {
     unset -f clear glt
 }
 
+test_rse() {
+    local name_
+    local output_
+    local value_='a b\c$HOME"'\''*=é'
+
+    output_=$(rse RSE_TEST 2>/dev/null <<< "$value_"
+              bash -c 'printf %s "$RSE_TEST"')
+    assert_equal "$value_" "$output_" "rse exports the value verbatim"
+
+    output_=$(rse RSE_TEST 2>&1 <<< "$value_")
+    assert_status 0 "$?" "rse succeeds"
+    [[ $output_ != *"$value_"* ]] || fail "rse does not print the value"
+
+    output_=$(RSE_TEST=old; rse RSE_TEST 2>/dev/null <<< ""
+              echo "$? $RSE_TEST")
+    assert_equal "1 old" "$output_" "rse keeps the old value on empty input"
+
+    output_=$(RSE_TEST=old; rse RSE_TEST 2>/dev/null < /dev/null
+              echo "$? $RSE_TEST")
+    assert_equal "1 old" "$output_" "rse keeps the old value at end of input"
+
+    output_=$(rse 2>&1 <<< value)
+    assert_status 2 "$?" "rse requires a variable name"
+    output_=$(rse ONE TWO 2>&1 <<< value)
+    assert_status 2 "$?" "rse rejects extra arguments"
+    output_=$(rse 'not-a-name' 2>&1 <<< value)
+    assert_status 2 "$?" "rse rejects an invalid variable name"
+    [[ $output_ != *not-a-name* ]] ||
+        fail "rse does not repeat an invalid name"
+    for name_ in '' 1A A-B é Aé 'A[0]' 'A=b'; do
+        output_=$(rse "$name_" 2>&1 <<< value)
+        assert_status 2 "$?" "rse rejects the name '${name_}'"
+    done
+}
+
 test_seconds_interval
 test_seconds_default_interval
 test_minutes_interval
@@ -305,6 +340,7 @@ test_research_help
 test_resmake
 test_resgrep
 test_jb_git_status
+test_rse
 
 if (( failures_ > 0 )); then
     exit 1
