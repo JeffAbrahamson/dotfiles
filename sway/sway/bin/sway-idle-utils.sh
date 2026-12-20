@@ -1,10 +1,10 @@
 #!/bin/bash
 
-# Common functions for logging to sway-desktop idle support.
+# Common functions for the desktop and laptop idle scripts.
 
 . $HOME/bin/p27.sh
 PATH=/usr/bin:/bin:$HOME/bin
-log_to_file "$HOME/sway-desktop-idle" quiet
+log_to_file "$HOME/sway-idle" quiet
 log_line "$0 $*"
 
 only_desktop_host() {

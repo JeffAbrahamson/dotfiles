@@ -4,7 +4,7 @@
 # to exec what-next and so choose whether renewed inactivity should
 # mean to suspend.
 
-. $HOME/bin/sway-desktop-utils.sh
+. $HOME/bin/sway-idle-utils.sh
 
 only_desktop_host
 swaymsg "output * dpms on"
