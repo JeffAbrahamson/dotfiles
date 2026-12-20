@@ -57,9 +57,9 @@ input 1:1:AT_Translated_Set_2_keyboard {
 }
 
 bindsym $mod+Control+L exec swaylock
-# This will be ignored on hosts that don't support it.
-# E.g., it's only meant for desktop use.
-bindsym $mod+Control+M exec sway-desktop-idle-suspendable
+# Each script exits unless it suits this host: the desktop locks and
+# suspends quickly, a laptop does what closing the lid does.
+bindsym $mod+Control+M exec sway-desktop-idle-suspendable; exec sway-laptop-suspend
 # bindsym $mod+Control+M exec "swaylock & (sleep .2; swaymsg 'output * dpms off')"
 bindsym $mod+Control+P exec "swaylock & (sleep .2; systemctl suspend)"
 

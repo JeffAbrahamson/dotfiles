@@ -1,0 +1,9 @@
+#!/bin/bash
+
+. $HOME/bin/sway-idle-utils.sh
+
+only_laptop_host
+
+# Do what closing the lid does: logind suspends (HandleLidSwitch), and
+# swayidle's before-sleep locks the screen first.
+exec systemctl suspend
