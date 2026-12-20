@@ -14,6 +14,13 @@ only_desktop_host() {
     fi
 }
 
+only_laptop_host() {
+    if [ "X$HOSTNAME" = Xvogel ]; then
+	log_line "Host '$HOSTNAME' is the desktop, not starting laptop idle."
+	exit 0
+    fi
+}
+
 kill_idle_with_status() {
     # My intention is to replace any existing swayidle process I'm running.
     #

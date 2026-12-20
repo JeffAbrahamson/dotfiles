@@ -1108,7 +1108,11 @@ wal-enable() {
         rm -f "$pid_file"
     fi
 
-    "$HOME/bin/sway-desktop-idle-active" >/dev/null 2>&1 &
+    # Each script exits unless it suits this host, so run both rather
+    # than repeating the host test here.  setsid detaches swayidle from
+    # this shell, which would otherwise kill it with SIGHUP on closing.
+    setsid -f "$HOME/bin/sway-desktop-idle-active" >/dev/null 2>&1
+    setsid -f "$HOME/bin/sway-laptop-idle-active" >/dev/null 2>&1
 }
 
 wal() {
